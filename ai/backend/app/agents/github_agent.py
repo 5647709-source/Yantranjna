@@ -7,6 +7,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field
 
+from app.agents.fallback import (
+    analyze_github_deterministic,
+    fallback_enabled,
+    is_ollama_connection_error,
+)
+
 
 class GitHubAnalysis(BaseModel):
     verified_skills: List[str] = Field(
@@ -116,16 +122,22 @@ def run_github_agent(repo_data: dict) -> GitHubAnalysis:
     """Analyze fetched GitHub repository data independently (in parallel with Agent 1 & 2)."""
     fetch_errors: List[str] = list(repo_data.get("fetch_errors") or [])
 
-    chain = _prompt | _get_llm().with_structured_output(GitHubAnalysis)
-    analysis: GitHubAnalysis = chain.invoke(
-        {
-            "languages": repo_data.get("languages", {}),
-            "commit_count": repo_data.get("commit_count", 0),
-            "commits": repo_data.get("commits", []),
-            "fetch_errors": fetch_errors,
-            "readme": repo_data.get("readme", ""),
-        }
-    )
+    try:
+        chain = _prompt | _get_llm().with_structured_output(GitHubAnalysis)
+        analysis: GitHubAnalysis = chain.invoke(
+            {
+                "languages": repo_data.get("languages", {}),
+                "commit_count": repo_data.get("commit_count", 0),
+                "commits": repo_data.get("commits", []),
+                "fetch_errors": fetch_errors,
+                "readme": repo_data.get("readme", ""),
+            }
+        )
+    except Exception as exc:
+        if fallback_enabled() and is_ollama_connection_error(exc):
+            analysis = GitHubAnalysis(**analyze_github_deterministic(repo_data))
+        else:
+            raise
 
     merged_flags = list(analysis.red_flags)
     existing_lower = {flag.lower() for flag in merged_flags}

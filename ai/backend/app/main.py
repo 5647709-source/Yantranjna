@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+import json
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Dict, Optional
+from datetime import datetime, timezone
+from typing import Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,13 +21,42 @@ from app.agents.github_agent import fetch_repo_data, run_github_agent
 from app.agents.resume_agent import run_resume_agent
 from app.agents.scoring_agent import run_scoring_agent
 from app.database import get_db, init_db
-from app.models import AssessmentSession, CandidateRecord, QuarantinedSubmission
+from app.models import (
+    AssessmentSession,
+    CandidateConsent,
+    CandidateRecord,
+    HumanReview,
+    ProofCard,
+    QuarantinedSubmission,
+)
 from app.security.sentinel import sentinel_runnable
+from app.security.signing import get_public_key_pem, sign_payload, verify_signature
 
 
 class SubmitAssessmentRequest(BaseModel):
     session_id: str
     user_answers: Dict[str, str] = Field(default_factory=dict)
+
+
+class ConsentRequest(BaseModel):
+    share_name: bool = False
+    share_college: bool = False
+    college: Optional[str] = None
+    shared_skills: List[str] = Field(default_factory=list)
+
+
+class TamperCheckRequest(BaseModel):
+    payload: dict
+    signature: str
+
+
+class ReviewFlagRequest(BaseModel):
+    flags: List[str] = Field(default_factory=list)
+
+
+class ReviewDecisionRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED"]
+    note: str = ""
 
 
 @asynccontextmanager
@@ -66,6 +97,16 @@ def _serialize_candidate(record: CandidateRecord) -> dict:
         "one_line_description": record.one_line_description,
         "limitations": record.limitations,
         "created_at": record.created_at.isoformat() if record.created_at else None,
+    }
+
+
+@app.get("/")
+def root() -> dict:
+    return {
+        "project": "Yantrajna — VERITY Proof-of-Work API",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
     }
 
 
@@ -184,6 +225,11 @@ async def analyze_submission(
         "status": "CLEAN",
         "session_id": session_id,
         "public_questions": assessment["public_questions"],
+        "findings": {
+            "resume": resume_dict,
+            "certificate": cert_dict,
+            "github": github_dict,
+        },
     }
 
 
@@ -224,9 +270,456 @@ async def submit_assessment(
     return _serialize_candidate(record)
 
 
+@app.get("/api/candidates")
+def list_candidates(db: Session = Depends(get_db)) -> list[dict]:
+    records = db.query(CandidateRecord).order_by(CandidateRecord.id.desc()).all()
+    return [_serialize_candidate(record) for record in records]
+
+
 @app.get("/api/candidates/{candidate_id}")
 def get_candidate(candidate_id: int, db: Session = Depends(get_db)) -> dict:
     record = db.query(CandidateRecord).filter(CandidateRecord.id == candidate_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Candidate not found")
     return _serialize_candidate(record)
+
+
+def _skill_status(score: int) -> str:
+    if score >= 70:
+        return "VERIFIED"
+    if score >= 40:
+        return "SUPPORTED"
+    return "UNVERIFIED"
+
+
+def _compute_overall_status(
+    skill_scores: Dict[str, int],
+    red_flags: List[str],
+    latest_review: Optional[HumanReview],
+) -> str:
+    if latest_review:
+        if latest_review.status == "REJECTED":
+            return "FLAGGED"
+        if latest_review.status == "PENDING_REVIEW":
+            return "NEEDS_REVIEW"
+    if red_flags and not (latest_review and latest_review.status == "APPROVED"):
+        return "NEEDS_REVIEW"
+    if not skill_scores:
+        return "UNVERIFIED"
+    if any(score >= 70 for score in skill_scores.values()):
+        return "VERIFIED"
+    if any(score >= 40 for score in skill_scores.values()):
+        return "SUPPORTED"
+    return "UNVERIFIED"
+
+
+# --- Privacy-First Selective Disclosure (Consent) ---
+@app.get("/api/candidates/{candidate_id}/consent")
+def get_consent(candidate_id: int, db: Session = Depends(get_db)) -> dict:
+    record = db.query(CandidateRecord).filter(CandidateRecord.id == candidate_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    consent = (
+        db.query(CandidateConsent)
+        .filter(CandidateConsent.candidate_id == candidate_id)
+        .first()
+    )
+    if not consent:
+        return {
+            "candidate_id": candidate_id,
+            "share_name": False,
+            "share_college": False,
+            "college": None,
+            "shared_skills": [],
+            "updated_at": None,
+        }
+    return {
+        "candidate_id": consent.candidate_id,
+        "share_name": consent.share_name,
+        "share_college": consent.share_college,
+        "college": consent.college,
+        "shared_skills": consent.shared_skills,
+        "updated_at": consent.updated_at.isoformat() if consent.updated_at else None,
+    }
+
+
+@app.put("/api/candidates/{candidate_id}/consent")
+def save_consent(
+    candidate_id: int,
+    payload: ConsentRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    record = db.query(CandidateRecord).filter(CandidateRecord.id == candidate_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    deduped_skills: Dict[str, str] = {}
+    for s in payload.shared_skills:
+        cleaned = s.strip()
+        if cleaned and cleaned.lower() not in deduped_skills:
+            deduped_skills[cleaned.lower()] = cleaned
+    cleaned_skills = sorted(deduped_skills.values(), key=str.lower)
+    consent = (
+        db.query(CandidateConsent)
+        .filter(CandidateConsent.candidate_id == candidate_id)
+        .first()
+    )
+    if consent:
+        consent.share_name = payload.share_name
+        consent.share_college = payload.share_college
+        consent.college = payload.college.strip() if payload.college else None
+        consent.shared_skills = cleaned_skills
+        consent.updated_at = datetime.now(timezone.utc)
+    else:
+        consent = CandidateConsent(
+            candidate_id=candidate_id,
+            share_name=payload.share_name,
+            share_college=payload.share_college,
+            college=payload.college.strip() if payload.college else None,
+            shared_skills=cleaned_skills,
+        )
+        db.add(consent)
+
+    db.commit()
+    db.refresh(consent)
+    return {
+        "candidate_id": consent.candidate_id,
+        "share_name": consent.share_name,
+        "share_college": consent.share_college,
+        "college": consent.college,
+        "shared_skills": consent.shared_skills,
+        "updated_at": consent.updated_at.isoformat() if consent.updated_at else None,
+    }
+
+
+# --- Signed Proof Card & Tamper Detection (Ed25519 + SHA-256) ---
+@app.post("/api/candidates/{candidate_id}/proof")
+def create_proof_card(candidate_id: int, db: Session = Depends(get_db)) -> dict:
+    record = db.query(CandidateRecord).filter(CandidateRecord.id == candidate_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    session_row = (
+        db.query(AssessmentSession)
+        .filter(AssessmentSession.id == record.session_id)
+        .first()
+    )
+    red_flags = (
+        list((session_row.github_analysis or {}).get("red_flags", []))
+        if session_row
+        else []
+    )
+    consent = (
+        db.query(CandidateConsent)
+        .filter(CandidateConsent.candidate_id == candidate_id)
+        .first()
+    )
+    latest_review = (
+        db.query(HumanReview)
+        .filter(HumanReview.candidate_id == candidate_id)
+        .order_by(HumanReview.id.desc())
+        .first()
+    )
+
+    share_name = bool(consent.share_name) if consent else False
+    share_college = bool(consent.share_college) if consent else False
+    college_value = consent.college if (consent and consent.college) else "Not provided"
+    allowed_skills = (
+        {s.strip().lower() for s in consent.shared_skills if s.strip()}
+        if consent
+        else set()
+    )
+
+    disclosed_skills = [
+        {
+            "skill": skill,
+            "score": int(score),
+            "status": _skill_status(int(score)),
+        }
+        for skill, score in (record.skill_scores or {}).items()
+        if skill.strip().lower() in allowed_skills
+    ]
+
+    overall_status = _compute_overall_status(
+        record.skill_scores or {}, red_flags, latest_review
+    )
+    proof_id = str(uuid.uuid4())
+    payload = {
+        "proof_id": proof_id,
+        "candidate_id": candidate_id,
+        "name": record.candidate_name if share_name else "REDACTED (private)",
+        "college": college_value if share_college else "REDACTED (private)",
+        "overall_status": overall_status,
+        "skills": disclosed_skills,
+        "summary": record.one_line_description,
+        "limitations": record.limitations,
+        "red_flags": red_flags,
+        "resume_reference": record.resume_reference,
+        "issued_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    signed = sign_payload(payload)
+    card = ProofCard(
+        id=proof_id,
+        candidate_id=candidate_id,
+        overall_status=overall_status,
+        payload_json=signed["payload_json"],
+        data_hash=signed["data_hash"],
+        signature=signed["signature"],
+    )
+    db.add(card)
+    db.commit()
+    db.refresh(card)
+
+    return {
+        "proof_id": card.id,
+        "payload": payload,
+        "data_hash": card.data_hash,
+        "signature": card.signature,
+        "public_key_pem": get_public_key_pem(),
+    }
+
+
+@app.get("/api/proofs")
+def list_proof_cards(db: Session = Depends(get_db)) -> list[dict]:
+    cards = db.query(ProofCard).order_by(ProofCard.created_at.desc()).all()
+    results = []
+    for card in cards:
+        payload = json.loads(card.payload_json)
+        results.append(
+            {
+                "proof_id": card.id,
+                "candidate_id": card.candidate_id,
+                "name": payload.get("name", "REDACTED (private)"),
+                "college": payload.get("college", "REDACTED (private)"),
+                "overall_status": card.overall_status,
+                "skills_count": len(payload.get("skills", [])),
+                "issued_at": payload.get("issued_at"),
+            }
+        )
+    return results
+
+
+@app.post("/api/proofs/verify")
+def verify_proof_tamper_check(request: TamperCheckRequest) -> dict:
+    check = verify_signature(request.payload, request.signature)
+    return {
+        **check,
+        "public_key_pem": get_public_key_pem(),
+    }
+
+
+@app.get("/api/proofs/{proof_id}")
+def get_and_verify_proof_card(proof_id: str, db: Session = Depends(get_db)) -> dict:
+    card = db.query(ProofCard).filter(ProofCard.id == proof_id).first()
+    if not card:
+        raise HTTPException(status_code=404, detail="Proof card not found")
+
+    payload = json.loads(card.payload_json)
+    check = verify_signature(payload, card.signature)
+    hash_matches = check["computed_hash"] == card.data_hash
+    valid = check["valid"] and hash_matches
+
+    return {
+        "proof_id": card.id,
+        "valid": valid,
+        "tampered": not valid,
+        "payload": payload,
+        "data_hash": card.data_hash,
+        "signature": card.signature,
+        "public_key_pem": get_public_key_pem(),
+    }
+
+
+# --- Employer Skill-Based Search (Consented & Verified Proof Cards Only) ---
+@app.get("/api/employers/search")
+def search_candidates_by_skill(
+    skill: str,
+    min_score: int = 0,
+    db: Session = Depends(get_db),
+) -> dict:
+    target = skill.strip().lower()
+    if not target:
+        raise HTTPException(status_code=400, detail="Skill query cannot be empty")
+
+    cards = db.query(ProofCard).order_by(ProofCard.created_at.desc()).all()
+    matches = []
+    for card in cards:
+        payload = json.loads(card.payload_json)
+        check = verify_signature(payload, card.signature)
+        if not (check["valid"] and check["computed_hash"] == card.data_hash):
+            continue
+
+        for entry in payload.get("skills", []):
+            if (
+                entry.get("skill", "").strip().lower() == target
+                and int(entry.get("score", 0)) >= min_score
+                and entry.get("status") in {"VERIFIED", "SUPPORTED"}
+            ):
+                matches.append(
+                    {
+                        "proof_id": card.id,
+                        "name": payload.get("name"),
+                        "college": payload.get("college"),
+                        "skill": entry.get("skill"),
+                        "score": entry.get("score"),
+                        "skill_status": entry.get("status"),
+                        "overall_status": payload.get("overall_status"),
+                        "issued_at": payload.get("issued_at"),
+                    }
+                )
+    return {"skill": target, "count": len(matches), "matches": matches}
+
+
+# --- Human-in-the-Loop Review Queue ---
+@app.get("/api/reviews/pending")
+def list_pending_reviews(db: Session = Depends(get_db)) -> dict:
+    quarantined = (
+        db.query(QuarantinedSubmission)
+        .filter(QuarantinedSubmission.status == "PENDING_REVIEW")
+        .order_by(QuarantinedSubmission.id.desc())
+        .all()
+    )
+    flagged_candidates = (
+        db.query(HumanReview)
+        .filter(HumanReview.status == "PENDING_REVIEW")
+        .order_by(HumanReview.id.desc())
+        .all()
+    )
+    return {
+        "quarantined_submissions": [
+            {
+                "quarantine_id": q.id,
+                "resume_filename": q.resume_filename,
+                "certificate_filename": q.certificate_filename,
+                "github_owner": q.github_owner,
+                "github_repo": q.github_repo,
+                "reasons": q.reasons,
+                "status": q.status,
+                "created_at": q.created_at.isoformat() if q.created_at else None,
+            }
+            for q in quarantined
+        ],
+        "candidate_reviews": [
+            {
+                "review_id": r.id,
+                "candidate_id": r.candidate_id,
+                "status": r.status,
+                "flags": r.flags,
+                "reviewer_note": r.reviewer_note,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in flagged_candidates
+        ],
+    }
+
+
+@app.post("/api/reviews/quarantine/{quarantine_id}/decide")
+def decide_quarantine_review(
+    quarantine_id: int,
+    body: ReviewDecisionRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    quarantined = (
+        db.query(QuarantinedSubmission)
+        .filter(QuarantinedSubmission.id == quarantine_id)
+        .first()
+    )
+    if not quarantined:
+        raise HTTPException(status_code=404, detail="Quarantined submission not found")
+
+    quarantined.status = body.decision
+    meta = dict(quarantined.metadata_json or {})
+    meta["reviewer_note"] = body.note
+    meta["decided_at"] = datetime.now(timezone.utc).isoformat()
+    quarantined.metadata_json = meta
+    db.commit()
+    db.refresh(quarantined)
+
+    return {
+        "quarantine_id": quarantined.id,
+        "status": quarantined.status,
+        "reviewer_note": body.note,
+    }
+
+
+@app.post("/api/reviews/candidate/{candidate_id}/flag")
+def flag_candidate_for_review(
+    candidate_id: int,
+    body: ReviewFlagRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    record = db.query(CandidateRecord).filter(CandidateRecord.id == candidate_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    existing = (
+        db.query(HumanReview)
+        .filter(
+            HumanReview.candidate_id == candidate_id,
+            HumanReview.status == "PENDING_REVIEW",
+        )
+        .first()
+    )
+    if existing:
+        return {
+            "review_id": existing.id,
+            "candidate_id": existing.candidate_id,
+            "status": existing.status,
+            "flags": existing.flags,
+            "message": "Already queued for review",
+        }
+
+    flags = [f.strip() for f in body.flags if f.strip()]
+    if not flags:
+        session_row = (
+            db.query(AssessmentSession)
+            .filter(AssessmentSession.id == record.session_id)
+            .first()
+        )
+        if session_row:
+            flags = list((session_row.github_analysis or {}).get("red_flags", []))
+    if not flags:
+        flags = ["Manual review requested"]
+
+    review = HumanReview(
+        candidate_id=candidate_id,
+        status="PENDING_REVIEW",
+        flags=flags,
+    )
+    db.add(review)
+    db.commit()
+    db.refresh(review)
+
+    return {
+        "review_id": review.id,
+        "candidate_id": review.candidate_id,
+        "status": review.status,
+        "flags": review.flags,
+    }
+
+
+@app.post("/api/reviews/{review_id}/decide")
+def decide_candidate_review(
+    review_id: int,
+    body: ReviewDecisionRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    review = db.query(HumanReview).filter(HumanReview.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=404, detail="Review not found")
+
+    review.status = body.decision
+    review.reviewer_note = body.note
+    review.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(review)
+
+    return {
+        "review_id": review.id,
+        "candidate_id": review.candidate_id,
+        "status": review.status,
+        "reviewer_note": review.reviewer_note,
+        "decided_at": review.decided_at.isoformat() if review.decided_at else None,
+    }

@@ -10,6 +10,12 @@ from pydantic import BaseModel
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.sign.validation import validate_pdf_signature
 
+from app.agents.fallback import (
+    extract_cert_fields,
+    fallback_enabled,
+    is_ollama_connection_error,
+)
+
 
 class CertInfo(BaseModel):
     candidate_name: Optional[str] = None
@@ -106,8 +112,14 @@ def run_certificate_agent(
     status='PENDING_NAME_MATCH' so finalize_certificate_verification can complete it.
     """
     if cert_text and cert_text.strip():
-        chain = _prompt | _get_llm().with_structured_output(CertInfo)
-        info = chain.invoke({"cert_text": cert_text})
+        try:
+            chain = _prompt | _get_llm().with_structured_output(CertInfo)
+            info = chain.invoke({"cert_text": cert_text})
+        except Exception as exc:
+            if fallback_enabled() and is_ollama_connection_error(exc):
+                info = CertInfo(**extract_cert_fields(cert_text))
+            else:
+                raise
     else:
         info = CertInfo()
 

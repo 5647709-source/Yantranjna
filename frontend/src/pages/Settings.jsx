@@ -4,7 +4,7 @@ import { Page, Card } from '../ui'
 export default function Settings() {
   const { user, input, update, clear, busy } = useApp()
   const [sure, setSure] = useState(false)
-  return <Page title="Your evidence. Your control." intro="Your passport is private. Sharing is not available yet.">
+  return <Page title="Your evidence. Your control." intro="Manage selective disclosure from your Skill Passport before sharing with employers.">
     <Card title="Profile"><p>{user.name}</p></Card>
     <Card title="GitHub access"><p>{input.token ? 'A token is held in this tab.' : 'No token held.'}</p>
       <button className="btn" disabled={!input.token || !!busy} onClick={() => update({ token: '' })}>Remove token</button><p>Removing it starts a new session.</p></Card>

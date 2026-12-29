@@ -1,5 +1,7 @@
 backend/private_key.pem
 backend/verity.db
+ai/backend/private_key.pem
+ai/backend/verity.db
 __pycache__/
 *.pyc
 .env

@@ -13,5 +13,5 @@ export default function Welcome() {
       <label>Your name<input value={name} onChange={e => setName(e.target.value)} /></label>
       <label className="check"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} />I agree to have my resume, certificate and chosen repository analysed by AI.</label>
       <button className="btn" disabled={!ok || !name.trim()} onClick={() => setUser({ name: name.trim() })}>Continue</button>
-      <p>GitHub sign-in will be added with the backend.</p></section></div>
+      <p>Connect your GitHub repository in the next steps to verify your real work.</p></section></div>
 }

@@ -6,6 +6,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field
 
+from app.agents.fallback import (
+    fallback_enabled,
+    generate_fallback_questions,
+    is_ollama_connection_error,
+)
+
 
 class AssessmentQuestion(BaseModel):
     id: int
@@ -52,16 +58,22 @@ def _get_llm() -> ChatOllama:
 
 def run_assessment_agent(resume_data: dict, cert_data: dict, github_data: dict) -> dict:
     """Cross-check all 3 agent outputs and produce up to 10 public MCQs plus answer_key."""
-    chain = _prompt | _get_llm().with_structured_output(Assessment)
-    result: Assessment = chain.invoke(
-        {
-            "resume_json": json.dumps(resume_data, indent=2),
-            "cert_json": json.dumps(cert_data, indent=2),
-            "github_json": json.dumps(github_data, indent=2),
-        }
-    )
-
-    questions = result.questions[:10]
+    try:
+        chain = _prompt | _get_llm().with_structured_output(Assessment)
+        result: Assessment = chain.invoke(
+            {
+                "resume_json": json.dumps(resume_data, indent=2),
+                "cert_json": json.dumps(cert_data, indent=2),
+                "github_json": json.dumps(github_data, indent=2),
+            }
+        )
+        questions = result.questions[:10]
+    except Exception as exc:
+        if fallback_enabled() and is_ollama_connection_error(exc):
+            raw_qs = generate_fallback_questions(resume_data, cert_data, github_data)
+            questions = [AssessmentQuestion(**q) for q in raw_qs]
+        else:
+            raise
     public_questions: List[dict] = []
     answer_key: Dict[str, Dict[str, str]] = {}
 

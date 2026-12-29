@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useApp } from '../store'
 import { Page, Card, Badge } from '../ui'
 async function check(f) {
-  if (!f.name.toLowerCase().endsWith('.pdf') || f.type !== 'application/pdf') return 'Choose a PDF file.'
+  if (!f.name.toLowerCase().endsWith('.pdf') || (f.type && f.type !== 'application/pdf')) return 'Choose a PDF file.'
   if (!f.size) return 'This file is empty.'
   if (f.size > 5 * 1024 * 1024) return 'This file is over 5 MB. Choose a smaller PDF.'
   if (await f.slice(0, 4).text() !== '%PDF') return 'This file is not a real PDF.'

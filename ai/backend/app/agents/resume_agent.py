@@ -5,6 +5,13 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field
 
+from app.agents.fallback import (
+    extract_name_from_text,
+    extract_skills_from_text,
+    fallback_enabled,
+    is_ollama_connection_error,
+)
+
 
 class ProjectClaim(BaseModel):
     name: str
@@ -45,5 +52,14 @@ def run_resume_agent(resume_text: str) -> ResumeAnalysis:
     if not resume_text or not resume_text.strip():
         return ResumeAnalysis(candidate_name="Unknown", claimed_skills=[], projects=[])
 
-    chain = _prompt | _get_llm().with_structured_output(ResumeAnalysis)
-    return chain.invoke({"resume_text": resume_text})
+    try:
+        chain = _prompt | _get_llm().with_structured_output(ResumeAnalysis)
+        return chain.invoke({"resume_text": resume_text})
+    except Exception as exc:
+        if fallback_enabled() and is_ollama_connection_error(exc):
+            return ResumeAnalysis(
+                candidate_name=extract_name_from_text(resume_text),
+                claimed_skills=extract_skills_from_text(resume_text),
+                projects=[],
+            )
+        raise

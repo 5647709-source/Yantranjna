@@ -6,6 +6,12 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel, Field
 
+from app.agents.fallback import (
+    build_fallback_summary,
+    fallback_enabled,
+    is_ollama_connection_error,
+)
+
 
 class CandidateSummary(BaseModel):
     one_line_description: str = Field(
@@ -112,13 +118,20 @@ def run_scoring_agent(
         user_answers=user_answers,
     )
 
-    chain = _prompt | _get_llm().with_structured_output(CandidateSummary)
-    summary: CandidateSummary = chain.invoke(
-        {
-            "scores_json": json.dumps(skill_scores),
-            "red_flags": github_data.get("red_flags", []),
-        }
-    )
+    try:
+        chain = _prompt | _get_llm().with_structured_output(CandidateSummary)
+        summary: CandidateSummary = chain.invoke(
+            {
+                "scores_json": json.dumps(skill_scores),
+                "red_flags": github_data.get("red_flags", []),
+            }
+        )
+    except Exception as exc:
+        if fallback_enabled() and is_ollama_connection_error(exc):
+            desc, lim = build_fallback_summary(skill_scores, list(github_data.get("red_flags", [])))
+            summary = CandidateSummary(one_line_description=desc, limitations=lim)
+        else:
+            raise
 
     return {
         "candidate_name": resume_data.get("candidate_name", "Unknown"),
